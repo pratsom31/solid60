@@ -1,0 +1,16 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+
+# Vercel
+.vercel/
+
+# Environment files (keep secrets out of git)
+.env
+.env.*
+
+# Logs and OS files
+*.log
+.DS_Store
