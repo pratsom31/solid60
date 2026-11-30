@@ -8,9 +8,11 @@ Built for people coming back after a hard year, who've burned out on intense pro
 
 - 60-day check-in grid
 - Daily activity logging (runs, circuits, steps, energy, sleep)
-- Progress photos with face blur option
+- Progress photos (shrunk to fit your device, optional whole-image blur in the gallery)
+- JSON backup & restore — move your challenge to another device
+- A real finish line: completion summary and a safe way to start a new cycle
 - Mindset reframes — not affirmations, actual cognitive shifts
-- Weekly schedule tracker
+- A fixed weekly template to plan around
 - No accounts. No cloud. Your data stays on your device.
 
 ## Running locally

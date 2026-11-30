@@ -1,9 +1,12 @@
 import { useState, useEffect, useRef } from "react";
-
-const STORAGE_KEY = "solid60_data";
-const STORAGE_START = "solid60_start";
-const STORAGE_USER = "solid60_user";
-const STORAGE_WARNED = "solid60_warned";
+import {
+  STORAGE_KEY, STORAGE_START, STORAGE_USER, STORAGE_WARNED, STORAGE_CYCLES,
+  photoKey, load, save, localDateKey, dayNumber, mindsetIndexFor,
+  applyDayPatch, dayIndexFromStart,
+  migratePhotos, resolvePhoto, allPhotos as collectPhotos,
+  exportBundle, validateBundle, importBundle, clampField,
+  cycleSummary, resetOwned,
+} from "./lib.js";
 
 const ORANGE = "#ff6b35";
 const BG = "#0e0e0f";
@@ -13,6 +16,7 @@ const MUTED = "#666";
 const TEXT = "#f0ede8";
 const GREEN = "#4caf50";
 const SOFTGREEN = "#7ecf7e";
+const RED = "#e05555";
 
 const MINDSET = [
   { title: "You're not starting over.", body: "You're starting from experience. Every attempt taught you something. This one counts." },
@@ -39,112 +43,213 @@ const WEEKLY = [
   { day: "Sun", location: "Recovery", activity: "Walk + weekly check-in", type: "recovery" },
 ];
 
-function load(key, fallback) {
-  try { const v = localStorage.getItem(key); return v ? JSON.parse(v) : fallback; }
-  catch { return fallback; }
-}
-function save(key, val) {
-  try { localStorage.setItem(key, JSON.stringify(val)); } catch {}
-}
-function todayKey() { return new Date().toISOString().split("T")[0]; }
-function dayNum(start) {
-  const diff = Math.floor((Date.now() - new Date(start)) / 86400000);
-  return Math.min(Math.max(diff + 1, 1), 60);
+// Shrink a photo to at most maxDim on its long edge and re-encode as JPEG so
+// 60 days of photos fit comfortably in local storage.
+function downscalePhoto(dataUrl, maxDim = 1080, quality = 0.82) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+      const w = Math.max(1, Math.round(img.width * scale));
+      const h = Math.max(1, Math.round(img.height * scale));
+      const c = document.createElement("canvas");
+      c.width = w;
+      c.height = h;
+      c.getContext("2d").drawImage(img, 0, 0, w, h);
+      resolve(c.toDataURL("image/jpeg", quality));
+    };
+    img.onerror = () => reject(new Error("Could not read that image"));
+    img.src = dataUrl;
+  });
 }
 
 export default function Solid60() {
   const [screen, setScreen] = useState("loading");
   const [user, setUser] = useState(null);
   const [data, setData] = useState({});
+  const [photos, setPhotos] = useState([]); // [[dayKey, dataUrl], ...]
   const [startDate, setStartDate] = useState(null);
+  const [cycles, setCycles] = useState([]);
   const [tab, setTab] = useState("today");
   const [photoModal, setPhotoModal] = useState(false);
   const [blurFace, setBlurFace] = useState(true);
   const [photoPreview, setPhotoPreview] = useState(null);
-  const [toast, setToast] = useState(null);
+  const [photoBusy, setPhotoBusy] = useState(false);
+  const [toast, setToast] = useState(null); // { msg, error }
+  const [storageIssue, setStorageIssue] = useState(false);
   const [dataWarning, setDataWarning] = useState(false);
   const [onboardStep, setOnboardStep] = useState(0);
   const [nameInput, setNameInput] = useState("");
   const [goalInput, setGoalInput] = useState("");
-  const [mindsetIdx] = useState(() => Math.floor(Math.random() * MINDSET.length));
+  const [importMsg, setImportMsg] = useState(null); // { ok | err }
+  const [newCycleModal, setNewCycleModal] = useState(false);
+  const [backupConfirmed, setBackupConfirmed] = useState(false);
   const fileRef = useRef();
+  const importRef = useRef();
+
+  // One stable reframe per calendar day (was: random on every reload).
+  const mindsetIdx = mindsetIndexFor(new Date(), MINDSET.length);
 
   useEffect(() => {
-    const u = load(STORAGE_USER, null);
-    const d = load(STORAGE_KEY, {});
-    const s = load(STORAGE_START, null);
-    setData(d);
+    const u = load(localStorage, STORAGE_USER, null);
+    const raw = load(localStorage, STORAGE_KEY, {});
+    // Old versions embedded photos in the main blob; move them out so every
+    // keystroke no longer re-serializes megabytes and the blob can't blow the
+    // storage quota. Unmovable photos stay embedded — nothing is lost.
+    const m = migratePhotos(localStorage, raw);
+    if (m.migrated > 0) save(localStorage, STORAGE_KEY, m.data);
+    if (m.failed > 0) setStorageIssue(true);
+    setData(m.data);
+    setPhotos(collectPhotos(localStorage, m.data));
+    setCycles(load(localStorage, STORAGE_CYCLES, []));
+    const s = load(localStorage, STORAGE_START, null);
     if (u && s) {
       setUser(u);
       setStartDate(s);
       setScreen("app");
-      const warned = load(STORAGE_WARNED, false);
-      if (!warned) { setDataWarning(true); save(STORAGE_WARNED, true); }
+      const warned = load(localStorage, STORAGE_WARNED, false);
+      if (!warned) { setDataWarning(true); save(localStorage, STORAGE_WARNED, true); }
     } else {
       setScreen("welcome");
     }
   }, []);
 
-  function updateData(dayK, field, value) {
-    const next = { ...data, [dayK]: { ...(data[dayK] || {}), [field]: value } };
+  // Write several fields in one save. Two back-to-back updateData calls would
+  // both spread the same stale `data`, so the second silently drops the first.
+  // Returns success; on failure the user hears about it — never a fake save.
+  function updateDay(dayK, patch) {
+    const next = applyDayPatch(data, dayK, patch);
+    if (!save(localStorage, STORAGE_KEY, next)) {
+      showToast("⚠ Couldn't save — device storage is full. Free space or export a backup.", true);
+      return false;
+    }
     setData(next);
-    save(STORAGE_KEY, next);
+    return true;
+  }
+  function updateData(dayK, field, value) {
+    return updateDay(dayK, { [field]: value });
   }
   function toggleField(field) {
-    const dk = todayKey();
+    const dk = localDateKey();
     const cur = (data[dk] || {})[field];
-    updateData(dk, field, !cur);
-    if (!cur) showToast("✓ Logged");
+    if (updateData(dk, field, !cur) && !cur) showToast("✓ Logged");
   }
-  function showToast(msg) { setToast(msg); setTimeout(() => setToast(null), 2200); }
+  function showToast(msg, error = false) {
+    setToast({ msg, error });
+    setTimeout(() => setToast(null), error ? 4000 : 2200);
+  }
 
   function finishOnboard() {
     if (!nameInput.trim()) return;
     const u = { name: nameInput.trim(), goal: goalInput.trim(), joined: new Date().toISOString() };
     const s = new Date().toISOString();
-    save(STORAGE_USER, u);
-    save(STORAGE_START, s);
+    if (!save(localStorage, STORAGE_USER, u) || !save(localStorage, STORAGE_START, s)) {
+      showToast("⚠ Couldn't save — device storage is full.", true);
+      return;
+    }
     setUser(u);
     setStartDate(s);
     setScreen("app");
     setDataWarning(true);
-    save(STORAGE_WARNED, true);
+    save(localStorage, STORAGE_WARNED, true);
   }
 
   function handlePhoto(e) {
     const file = e.target.files[0];
     if (!file) return;
+    setPhotoBusy(true);
     const reader = new FileReader();
-    reader.onload = ev => setPhotoPreview(ev.target.result);
+    reader.onload = async (ev) => {
+      try {
+        setPhotoPreview(await downscalePhoto(ev.target.result));
+      } catch {
+        showToast("⚠ Couldn't read that image", true);
+      } finally {
+        setPhotoBusy(false);
+      }
+    };
     reader.readAsDataURL(file);
+    e.target.value = ""; // picking the same file twice still fires change
   }
   function savePhoto() {
     if (!photoPreview) return;
-    const dk = todayKey();
-    updateData(dk, "photo", photoPreview);
-    updateData(dk, "photoBlur", blurFace);
+    const dk = localDateKey();
+    // Photo goes to its own key first; only when that lands do we record it.
+    if (!save(localStorage, photoKey(dk), photoPreview)) {
+      showToast("⚠ Couldn't save photo — device storage is full.", true);
+      return;
+    }
+    const ok = updateDay(dk, { photo: true, photoBlur: blurFace });
+    if (!ok) return; // error already toasted; no fake success
+    setPhotos(collectPhotos(localStorage, { ...data, [dk]: { ...(data[dk] || {}), photo: true, photoBlur: blurFace } }));
     setPhotoModal(false);
     setPhotoPreview(null);
     showToast("Photo saved");
   }
 
-  const dk = todayKey();
+  function exportBackup() {
+    const bundle = exportBundle(localStorage);
+    const blob = new Blob([JSON.stringify(bundle)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `solid60-backup-${localDateKey()}.json`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+    setImportMsg({ ok: "Backup downloaded — keep it somewhere safe." });
+  }
+  function handleImport(e) {
+    const file = e.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      let parsed;
+      try {
+        parsed = JSON.parse(ev.target.result);
+      } catch {
+        setImportMsg({ err: "That file isn't valid JSON." });
+        return;
+      }
+      const v = validateBundle(parsed);
+      if (!v.ok) { setImportMsg({ err: v.error }); return; }
+      const r = importBundle(localStorage, v.values);
+      if (!r.ok) { setImportMsg({ err: r.error }); return; }
+      setImportMsg({ ok: "Backup restored — reloading…" });
+      setTimeout(() => window.location.reload(), 900);
+    };
+    reader.readAsText(file);
+    e.target.value = "";
+  }
+
+  // Deliberate, safe: summary is archived to history first, then only Solid
+  // 60-owned keys are removed. Requires an explicit checkbox confirmation.
+  function startNewCycle() {
+    const history = [...cycles, cycleSummary(user, startDate, data, photos.length)];
+    resetOwned(localStorage);
+    save(localStorage, STORAGE_CYCLES, history);
+    window.location.reload();
+  }
+
+  const dk = localDateKey();
   const today = data[dk] || {};
-  const currentDay = startDate ? dayNum(startDate) : 1;
+  const currentDay = startDate ? dayNumber(startDate) : 1;
+  const isComplete = currentDay > 60;
+  const displayDay = Math.min(currentDay, 60);
   const allDays = startDate ? Array.from({ length: 60 }, (_, i) => {
     const d = new Date(new Date(startDate));
     d.setDate(d.getDate() + i);
-    const k = d.toISOString().split("T")[0];
+    const k = localDateKey(d);
     return { num: i + 1, key: k, d: data[k] || {}, isToday: i + 1 === currentDay, isPast: i + 1 < currentDay };
   }) : [];
 
   const totalChecked = Object.values(data).filter(d => d.checkedIn).length;
   const totalRuns = Object.values(data).filter(d => d.ran).length;
   const totalCircuits = Object.values(data).filter(d => d.circuit).length;
-  const allPhotos = Object.entries(data).filter(([, d]) => d.photo).sort(([a], [b]) => a.localeCompare(b));
-  const pct = Math.round((currentDay / 60) * 100);
-
-  const s = (obj) => Object.assign({}, obj);
+  const pct = Math.min(100, Math.round((currentDay / 60) * 100));
+  // Photo labels use local calendar dates, matching dayNumber/localDateKey.
+  const photoDay = (k) => {
+    const n = dayIndexFromStart(startDate, k);
+    return n == null ? "—" : Math.max(n, 1);
+  };
 
   // ─── LOADING ───────────────────────────────────────────────
   if (screen === "loading") return (
@@ -184,6 +289,20 @@ export default function Solid60() {
         <button onClick={() => setScreen("onboard")} style={{ background: ORANGE, border: "none", borderRadius: 14, padding: "16px 24px", color: "#fff", fontSize: 16, fontWeight: 700, cursor: "pointer", width: "100%" }}>
           Start my 60 days →
         </button>
+        <button onClick={() => importRef.current?.click()} style={{ background: "transparent", border: `1px solid ${BORDER}`, borderRadius: 14, padding: "14px 24px", color: TEXT, fontSize: 14, fontWeight: 600, cursor: "pointer", width: "100%", marginTop: 10 }}>
+          Restore from backup
+        </button>
+        <input ref={importRef} type="file" accept="application/json,.json" onChange={handleImport} style={{ display: "none" }} />
+        {importMsg && (
+          <p style={{ fontSize: 12, textAlign: "center", marginTop: 12, color: importMsg.err ? RED : GREEN }}>
+            {importMsg.err || importMsg.ok}
+          </p>
+        )}
+        {cycles.length > 0 && (
+          <p style={{ fontSize: 11, color: MUTED, textAlign: "center", marginTop: 12 }}>
+            {cycles.length} completed {cycles.length === 1 ? "cycle" : "cycles"} in your history on this device.
+          </p>
+        )}
         <p style={{ fontSize: 11, color: "#444", textAlign: "center", marginTop: 12 }}>Free. No account needed. Your data stays on your device.</p>
       </div>
     </div>
@@ -242,7 +361,7 @@ export default function Solid60() {
           <div>
             <div style={{ fontSize: 10, fontWeight: 700, letterSpacing: "0.16em", color: ORANGE, textTransform: "uppercase", marginBottom: 3 }}>Solid 60</div>
             <div style={{ fontSize: 26, fontWeight: 800, lineHeight: 1 }}>
-              {user?.name ? `Hey, ${user.name}.` : "Day"} <span style={{ color: MUTED, fontSize: 15, fontWeight: 400 }}>Day {currentDay} of 60</span>
+              {user?.name ? `Hey, ${user.name}.` : "Day"} <span style={{ color: MUTED, fontSize: 15, fontWeight: 400 }}>{isComplete ? "Complete 🎉" : `Day ${displayDay} of 60`}</span>
             </div>
           </div>
           <div style={{ textAlign: "right" }}>
@@ -258,6 +377,13 @@ export default function Solid60() {
         </div>
       </div>
 
+      {/* Persistent storage warning (e.g. photo migration could not finish) */}
+      {storageIssue && (
+        <div style={{ margin: "14px 20px 0", background: "#2a1010", border: `1px solid ${RED}`, borderRadius: 10, padding: "10px 13px", fontSize: 12, color: "#e0a0a0", lineHeight: 1.5 }}>
+          Storage is full — some photos couldn't be moved to safe storage. Export a backup in Info and free up browser space, or new saves may fail.
+        </div>
+      )}
+
       {/* Nav */}
       <div style={{ display: "flex", margin: "18px 20px 0", background: "#151517", borderRadius: 10, padding: 3, gap: 2 }}>
         {[["today","Today"],["grid","60 Days"],["photos","Photos"],["mindset","Mindset"],["info","Info"]].map(([id, label]) => (
@@ -269,8 +395,44 @@ export default function Solid60() {
 
       <div style={{ padding: "20px 20px 0" }}>
 
-        {/* ── TODAY ── */}
-        {tab === "today" && (
+        {/* ── TODAY (or COMPLETE) ── */}
+        {tab === "today" && isComplete && (
+          <div>
+            <div style={{ background: "#0e1f0e", border: `1px solid #2d5a2d`, borderRadius: 14, padding: "22px 18px", marginBottom: 16, textAlign: "center" }}>
+              <div style={{ fontSize: 34, marginBottom: 8 }}>🎉</div>
+              <div style={{ fontSize: 22, fontWeight: 800, color: SOFTGREEN, marginBottom: 6 }}>You finished Solid 60.</div>
+              <div style={{ fontSize: 13, color: "#6a9a6a", lineHeight: 1.6 }}>
+                Sixty days of showing up — imperfectly, consistently. That was the whole deal, and you did it.
+              </div>
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 16 }}>
+              {[["Days outside", totalChecked], ["Runs logged", totalRuns], ["Circuits done", totalCircuits], ["Photos taken", photos.length]].map(([l, v]) => (
+                <div key={l} style={{ background: CARD, borderRadius: 10, padding: "12px 13px" }}>
+                  <div style={{ fontSize: 22, fontWeight: 800, color: v > 0 ? ORANGE : "#333" }}>{v}</div>
+                  <div style={{ fontSize: 11, color: "#555", marginTop: 2 }}>{l}</div>
+                </div>
+              ))}
+            </div>
+
+            <button onClick={() => setTab("photos")} style={{ width: "100%", background: CARD, border: `1px solid ${BORDER}`, borderRadius: 12, padding: "13px 16px", color: TEXT, fontSize: 14, fontWeight: 600, cursor: "pointer", marginBottom: 8 }}>
+              📸 Look back at your {photos.length} {photos.length === 1 ? "photo" : "photos"}
+            </button>
+            <button onClick={exportBackup} style={{ width: "100%", background: CARD, border: `1px solid ${BORDER}`, borderRadius: 12, padding: "13px 16px", color: TEXT, fontSize: 14, fontWeight: 600, cursor: "pointer", marginBottom: 8 }}>
+              ⬇ Download a full backup (photos included)
+            </button>
+            <button onClick={() => { setNewCycleModal(true); setBackupConfirmed(false); }} style={{ width: "100%", background: ORANGE, border: "none", borderRadius: 12, padding: "14px 16px", color: "#fff", fontSize: 14, fontWeight: 700, cursor: "pointer", marginBottom: 8 }}>
+              Start a new 60 days →
+            </button>
+            {importMsg && (
+              <div style={{ fontSize: 12, color: importMsg.err ? RED : SOFTGREEN, lineHeight: 1.5, marginTop: 4 }}>
+                {importMsg.err || importMsg.ok}
+              </div>
+            )}
+          </div>
+        )}
+
+        {tab === "today" && !isComplete && (
           <div>
             <div style={{ background: CARD, borderRadius: 12, padding: "14px 16px", marginBottom: 16, borderLeft: `3px solid ${ORANGE}` }}>
               <div style={{ fontSize: 12, fontWeight: 700, color: ORANGE, marginBottom: 4 }}>{MINDSET[mindsetIdx].title}</div>
@@ -300,15 +462,15 @@ export default function Solid60() {
             <div style={{ fontSize: 10, fontWeight: 700, letterSpacing: "0.12em", color: "#555", textTransform: "uppercase", margin: "20px 0 10px" }}>Log today's numbers</div>
 
             {[
-              { f: "steps", label: "Steps", ph: "e.g. 9,240", sfx: "steps" },
+              { f: "steps", label: "Steps", ph: "e.g. 9240", sfx: "steps" },
               { f: "energy", label: "Energy level", ph: "1 – 5", sfx: "/ 5" },
-              { f: "sleep", label: "Sleep score", ph: "Amazfit score", sfx: "pts" },
+              { f: "sleep", label: "Sleep score", ph: "0 – 100", sfx: "pts" },
               { f: "rhr", label: "Resting heart rate", ph: "bpm", sfx: "bpm" },
             ].map(({ f, label, ph, sfx }) => (
               <div key={f} style={{ display: "flex", alignItems: "center", background: CARD, border: `1px solid ${BORDER}`, borderRadius: 12, padding: "11px 14px", marginBottom: 8 }}>
                 <div style={{ flex: 1 }}>
                   <div style={{ fontSize: 10, color: "#555", marginBottom: 3 }}>{label}</div>
-                  <input type="number" placeholder={ph} value={today[f] || ""} onChange={e => updateData(dk, f, e.target.value)} style={{ background: "transparent", border: "none", outline: "none", color: TEXT, fontSize: 16, fontWeight: 600, width: "100%" }} />
+                  <input type="number" placeholder={ph} value={today[f] ?? ""} onChange={e => updateData(dk, f, clampField(f, e.target.value))} style={{ background: "transparent", border: "none", outline: "none", color: TEXT, fontSize: 16, fontWeight: 600, width: "100%" }} />
                 </div>
                 <span style={{ fontSize: 11, color: "#444" }}>{sfx}</span>
               </div>
@@ -325,7 +487,7 @@ export default function Solid60() {
 
             <div style={{ fontSize: 10, fontWeight: 700, letterSpacing: "0.12em", color: "#555", textTransform: "uppercase", marginBottom: 10 }}>Challenge totals</div>
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 8 }}>
-              {[["Days outside", totalChecked], ["Runs logged", totalRuns], ["Circuits done", totalCircuits], ["Photos taken", allPhotos.length]].map(([l, v]) => (
+              {[["Days outside", totalChecked], ["Runs logged", totalRuns], ["Circuits done", totalCircuits], ["Photos taken", photos.length]].map(([l, v]) => (
                 <div key={l} style={{ background: CARD, borderRadius: 10, padding: "12px 13px" }}>
                   <div style={{ fontSize: 22, fontWeight: 800, color: v > 0 ? ORANGE : "#333" }}>{v}</div>
                   <div style={{ fontSize: 11, color: "#555", marginTop: 2 }}>{l}</div>
@@ -374,20 +536,22 @@ export default function Solid60() {
         {tab === "photos" && (
           <div>
             <div style={{ fontSize: 13, color: MUTED, marginBottom: 16, lineHeight: 1.6 }}>Progress photos are for you — not anyone else. The camera tells a longer story than any single shot.</div>
-            <button onClick={() => setPhotoModal(true)} style={{ width: "100%", background: ORANGE, border: "none", borderRadius: 12, padding: "13px 16px", color: "#fff", fontSize: 14, fontWeight: 700, cursor: "pointer", marginBottom: 20 }}>+ Add today's photo</button>
-            {allPhotos.length === 0 ? (
+            {!isComplete && (
+              <button onClick={() => setPhotoModal(true)} style={{ width: "100%", background: ORANGE, border: "none", borderRadius: 12, padding: "13px 16px", color: "#fff", fontSize: 14, fontWeight: 700, cursor: "pointer", marginBottom: 20 }}>+ Add today's photo</button>
+            )}
+            {photos.length === 0 ? (
               <div style={{ textAlign: "center", padding: "40px 0", color: "#444", fontSize: 13, lineHeight: 1.7 }}>
                 No photos yet.<br />Take your first one today.<br />
                 <span style={{ fontSize: 11, color: "#333", marginTop: 6, display: "block" }}>You'll be glad you did on day 60.</span>
               </div>
             ) : (
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-                {allPhotos.map(([k, d]) => (
+                {photos.map(([k, url]) => (
                   <div key={k} style={{ position: "relative", borderRadius: 12, overflow: "hidden", aspectRatio: "3/4", background: CARD }}>
-                    <img src={d.photo} alt={`Day progress`} style={{ width: "100%", height: "100%", objectFit: "cover", filter: d.photoBlur ? "blur(18px) brightness(0.65)" : "none", transform: d.photoBlur ? "scale(1.1)" : "none" }} />
+                    <img src={url} alt={`Day progress`} style={{ width: "100%", height: "100%", objectFit: "cover", filter: data[k]?.photoBlur ? "blur(18px) brightness(0.65)" : "none", transform: data[k]?.photoBlur ? "scale(1.1)" : "none" }} />
                     <div style={{ position: "absolute", bottom: 0, left: 0, right: 0, padding: "8px 10px", background: "linear-gradient(transparent,rgba(0,0,0,0.85))", fontSize: 11, color: "#ccc" }}>
-                      Day {startDate ? Math.floor((new Date(k) - new Date(startDate)) / 86400000) + 1 : "—"} · {k}
-                      {d.photoBlur && <span style={{ marginLeft: 6, fontSize: 10, color: ORANGE }}>blurred</span>}
+                      Day {photoDay(k)} · {k}
+                      {data[k]?.photoBlur && <span style={{ marginLeft: 6, fontSize: 10, color: ORANGE }}>blurred</span>}
                     </div>
                   </div>
                 ))}
@@ -426,8 +590,27 @@ export default function Solid60() {
               <div style={{ fontSize: 13, color: "#aa7755", lineHeight: 1.65 }}>
                 Your Solid 60 data — check-ins, photos, notes, and logs — is stored <strong style={{ color: "#cc9966" }}>only on this device, in this browser</strong>.<br /><br />
                 If you clear your browser data, uninstall the app, or switch to a different browser or device, your data will be lost. There are no cloud backups in this version.<br /><br />
-                <strong style={{ color: "#cc9966" }}>To protect your data:</strong> don't clear browser storage, and use the same browser consistently. A cloud sync feature is planned for a future version.
+                <strong style={{ color: "#cc9966" }}>To protect your data:</strong> download a backup below regularly, and use the same browser consistently.
               </div>
+            </div>
+
+            <div style={{ background: CARD, borderRadius: 14, padding: "16px 17px", marginBottom: 12 }}>
+              <div style={{ fontSize: 13, fontWeight: 700, color: TEXT, marginBottom: 6 }}>Backup &amp; move</div>
+              <div style={{ fontSize: 12, color: MUTED, lineHeight: 1.6, marginBottom: 12 }}>
+                One JSON file with everything — logs, notes and photos. Restore it here or on another device to pick up where you left off.
+              </div>
+              <button onClick={exportBackup} style={{ width: "100%", background: ORANGE, border: "none", borderRadius: 10, padding: "12px 16px", color: "#fff", fontSize: 13, fontWeight: 700, cursor: "pointer", marginBottom: 8 }}>
+                ⬇ Download backup
+              </button>
+              <button onClick={() => importRef.current.click()} style={{ width: "100%", background: "#2a2a2c", border: "none", borderRadius: 10, padding: "12px 16px", color: TEXT, fontSize: 13, cursor: "pointer" }}>
+                ↑ Restore from backup…
+              </button>
+              <input ref={importRef} type="file" accept="application/json,.json" onChange={handleImport} style={{ display: "none" }} />
+              {importMsg && (
+                <div style={{ fontSize: 12, color: importMsg.err ? RED : SOFTGREEN, lineHeight: 1.5, marginTop: 10 }}>
+                  {importMsg.err ? `⚠ ${importMsg.err}` : `✓ ${importMsg.ok}`}
+                </div>
+              )}
             </div>
 
             <div style={{ background: CARD, borderRadius: 14, padding: "16px 17px", marginBottom: 12 }}>
@@ -436,7 +619,7 @@ export default function Solid60() {
                 {[
                   ["Name", user?.name || "—"],
                   ["Started", startDate ? new Date(startDate).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" }) : "—"],
-                  ["Current day", `Day ${currentDay} of 60`],
+                  ["Current day", isComplete ? `Complete (day ${currentDay})` : `Day ${currentDay} of 60`],
                   ["Days checked in", `${totalChecked} / 60`],
                   ["Runs logged", totalRuns],
                   ["Circuits done", totalCircuits],
@@ -448,6 +631,18 @@ export default function Solid60() {
                 ))}
               </div>
             </div>
+
+            {cycles.length > 0 && (
+              <div style={{ background: CARD, borderRadius: 14, padding: "16px 17px", marginBottom: 12 }}>
+                <div style={{ fontSize: 13, fontWeight: 700, color: TEXT, marginBottom: 10 }}>Past cycles</div>
+                {cycles.map((c, i) => (
+                  <div key={i} style={{ fontSize: 12, color: "#888", borderBottom: i < cycles.length - 1 ? `1px solid ${BORDER}` : "none", paddingBottom: 8, marginBottom: 8, lineHeight: 1.6 }}>
+                    <strong style={{ color: TEXT }}>{c.name || "Solid 60"}</strong> — started {new Date(c.started).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" })}<br />
+                    {c.checkedIn} check-ins · {c.ran} runs · {c.circuits} circuits · {c.photos} photos
+                  </div>
+                ))}
+              </div>
+            )}
 
             {user?.goal && (
               <div style={{ background: CARD, borderRadius: 14, padding: "16px 17px", marginBottom: 12 }}>
@@ -465,7 +660,7 @@ export default function Solid60() {
               </div>
             </div>
 
-            <button onClick={() => { if (window.confirm("Reset all your Solid 60 data? This cannot be undone.")) { localStorage.clear(); window.location.reload(); } }} style={{ width: "100%", background: "transparent", border: `1px solid #3a1a1a`, borderRadius: 12, padding: "12px 16px", color: "#aa4444", fontSize: 13, cursor: "pointer", marginTop: 8 }}>
+            <button onClick={() => { if (window.confirm("Reset all your Solid 60 data on this device? Only Solid 60's own keys are removed; other site data is untouched. This cannot be undone.")) { resetOwned(localStorage); window.location.reload(); } }} style={{ width: "100%", background: "transparent", border: `1px solid #3a1a1a`, borderRadius: 12, padding: "12px 16px", color: "#aa4444", fontSize: 13, cursor: "pointer", marginTop: 8 }}>
               Reset challenge data
             </button>
           </div>
@@ -477,13 +672,15 @@ export default function Solid60() {
         <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.92)", display: "flex", alignItems: "center", justifyContent: "center", padding: 24, zIndex: 100 }}>
           <div style={{ background: "#1a1a1c", borderRadius: 16, padding: 22, width: "100%", maxWidth: 380 }}>
             <div style={{ fontSize: 15, fontWeight: 700, marginBottom: 4 }}>Progress photo</div>
-            <div style={{ fontSize: 12, color: "#555", marginBottom: 18, lineHeight: 1.5 }}>Stored on this device only. Never shared.</div>
+            <div style={{ fontSize: 12, color: "#555", marginBottom: 18, lineHeight: 1.5 }}>Shrunk to fit your device storage. Stored on this device only. Never shared.</div>
             {photoPreview ? (
               <div style={{ position: "relative", borderRadius: 10, overflow: "hidden", marginBottom: 14, aspectRatio: "3/4", background: "#111" }}>
                 <img src={photoPreview} alt="Preview" style={{ width: "100%", height: "100%", objectFit: "cover", filter: blurFace ? "blur(20px) brightness(0.65)" : "none", transform: blurFace ? "scale(1.1)" : "none" }} />
               </div>
             ) : (
-              <div onClick={() => fileRef.current.click()} style={{ border: `1.5px dashed #333`, borderRadius: 10, padding: "36px 20px", textAlign: "center", marginBottom: 14, cursor: "pointer", color: "#555", fontSize: 13 }}>Tap to choose a photo</div>
+              <div onClick={() => fileRef.current.click()} style={{ border: `1.5px dashed #333`, borderRadius: 10, padding: "36px 20px", textAlign: "center", marginBottom: 14, cursor: "pointer", color: "#555", fontSize: 13 }}>
+                {photoBusy ? "Preparing…" : "Tap to choose a photo"}
+              </div>
             )}
             <input ref={fileRef} type="file" accept="image/*" onChange={handlePhoto} style={{ display: "none" }} />
             {!photoPreview && <button onClick={() => fileRef.current.click()} style={{ width: "100%", background: "#2a2a2c", border: "none", borderRadius: 10, padding: 12, color: TEXT, fontSize: 14, cursor: "pointer", marginBottom: 12 }}>Choose photo</button>}
@@ -492,13 +689,40 @@ export default function Solid60() {
                 <div style={{ position: "absolute", top: 2, left: blurFace ? 17 : 2, width: 15, height: 15, borderRadius: "50%", background: "#fff", transition: "left 0.2s" }} />
               </div>
               <div>
-                <div style={{ fontSize: 13, fontWeight: 600 }}>Blur face</div>
-                <div style={{ fontSize: 11, color: "#555" }}>{blurFace ? "Upper portion blurred" : "Full photo visible"}</div>
+                <div style={{ fontSize: 13, fontWeight: 600 }}>Blur photo</div>
+                <div style={{ fontSize: 11, color: "#555" }}>{blurFace ? "Whole image blurred in the gallery" : "Full photo visible"}</div>
               </div>
             </div>
             <div style={{ display: "flex", gap: 8 }}>
               <button onClick={() => { setPhotoModal(false); setPhotoPreview(null); }} style={{ flex: 1, background: "#2a2a2c", border: "none", borderRadius: 10, padding: 12, color: "#888", fontSize: 14, cursor: "pointer" }}>Cancel</button>
-              <button onClick={savePhoto} disabled={!photoPreview} style={{ flex: 2, background: photoPreview ? ORANGE : "#2a2a2c", border: "none", borderRadius: 10, padding: 12, color: photoPreview ? "#fff" : "#444", fontSize: 14, fontWeight: 700, cursor: photoPreview ? "pointer" : "default" }}>Save photo</button>
+              <button onClick={savePhoto} disabled={!photoPreview || photoBusy} style={{ flex: 2, background: photoPreview ? ORANGE : "#2a2a2c", border: "none", borderRadius: 10, padding: 12, color: photoPreview ? "#fff" : "#444", fontSize: 14, fontWeight: 700, cursor: photoPreview ? "pointer" : "default" }}>Save photo</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* New-cycle confirmation */}
+      {newCycleModal && (
+        <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.92)", display: "flex", alignItems: "center", justifyContent: "center", padding: 24, zIndex: 100 }}>
+          <div style={{ background: "#1a1a1c", borderRadius: 16, padding: 22, width: "100%", maxWidth: 380 }}>
+            <div style={{ fontSize: 15, fontWeight: 700, marginBottom: 8 }}>Start a new 60 days?</div>
+            <div style={{ fontSize: 13, color: "#888", lineHeight: 1.65, marginBottom: 14 }}>
+              Your finished challenge's totals stay in your history. Its detailed logs, notes and photos are <strong style={{ color: TEXT }}>removed from this device</strong> to make room — download a backup first if you want to keep them.
+            </div>
+            <button onClick={exportBackup} style={{ width: "100%", background: "#2a2a2c", border: "none", borderRadius: 10, padding: 12, color: TEXT, fontSize: 13, cursor: "pointer", marginBottom: 12 }}>
+              ⬇ Download backup first
+            </button>
+            <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "10px 12px", background: "#111", borderRadius: 10, marginBottom: 14, cursor: "pointer" }} onClick={() => setBackupConfirmed(!backupConfirmed)}>
+              <div style={{ width: 18, height: 18, borderRadius: 4, border: `1.5px solid ${backupConfirmed ? ORANGE : "#444"}`, background: backupConfirmed ? ORANGE : "transparent", color: "#fff", fontSize: 12, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+                {backupConfirmed ? "✓" : ""}
+              </div>
+              <div style={{ fontSize: 12, color: "#999", lineHeight: 1.4 }}>I have a backup, or I don't need one.</div>
+            </div>
+            <div style={{ display: "flex", gap: 8 }}>
+              <button onClick={() => setNewCycleModal(false)} style={{ flex: 1, background: "#2a2a2c", border: "none", borderRadius: 10, padding: 12, color: "#888", fontSize: 14, cursor: "pointer" }}>Cancel</button>
+              <button onClick={startNewCycle} disabled={!backupConfirmed} style={{ flex: 2, background: backupConfirmed ? ORANGE : "#2a2a2c", border: "none", borderRadius: 10, padding: 12, color: backupConfirmed ? "#fff" : "#444", fontSize: 14, fontWeight: 700, cursor: backupConfirmed ? "pointer" : "default" }}>
+                Start new cycle
+              </button>
             </div>
           </div>
         </div>
@@ -511,8 +735,8 @@ export default function Solid60() {
             <div style={{ fontSize: 18, fontWeight: 800, marginBottom: 8 }}>Before you start</div>
             <div style={{ fontSize: 13, color: "#888", lineHeight: 1.7, marginBottom: 20 }}>
               Your data is stored <strong style={{ color: TEXT }}>only on this device</strong>, in this browser. Nothing goes to a server.<br /><br />
-              This means if you clear your browser data or switch devices, your progress won't carry over. We're working on cloud sync for a future version.<br /><br />
-              <span style={{ color: ORANGE }}>Use the same browser consistently and don't clear storage to keep your data safe.</span>
+              This means if you clear your browser data or switch devices, your progress won't carry over unless you download a backup from the Info tab.<br /><br />
+              <span style={{ color: ORANGE }}>Use the same browser consistently and download a backup now and then to keep your data safe.</span>
             </div>
             <button onClick={() => setDataWarning(false)} style={{ width: "100%", background: ORANGE, border: "none", borderRadius: 12, padding: "14px 16px", color: "#fff", fontSize: 15, fontWeight: 700, cursor: "pointer" }}>
               Got it — let's go
@@ -523,8 +747,8 @@ export default function Solid60() {
 
       {/* Toast */}
       {toast && (
-        <div style={{ position: "fixed", bottom: 92, left: "50%", transform: "translateX(-50%)", background: ORANGE, color: "#fff", padding: "9px 18px", borderRadius: 20, fontSize: 13, fontWeight: 600, zIndex: 300, whiteSpace: "nowrap" }}>
-          {toast}
+        <div style={{ position: "fixed", bottom: 92, left: "50%", transform: "translateX(-50%)", background: toast.error ? RED : ORANGE, color: "#fff", padding: "9px 18px", borderRadius: 20, fontSize: 13, fontWeight: 600, zIndex: 300, maxWidth: "90vw", textAlign: "center" }}>
+          {toast.msg}
         </div>
       )}
 
